@@ -75,6 +75,10 @@ pub struct Session {
     pub sender_alias: String,
     pub files: HashMap<String, FileSlot>, // fileId -> slot
     pub last_activity: Instant,
+    /// Each running upload holds a clone, so a strong count above 1 means data
+    /// is in flight. Dropping the handler (client gone) releases it, and a
+    /// late upload can only ever affect its own session.
+    pub uploads: Arc<()>,
 }
 
 /// The single session slot. `Reserved` marks the brief window while an accept
@@ -166,8 +170,11 @@ pub async fn reap_stale_sessions(state: Shared) {
     loop {
         tokio::time::sleep(REAPER_INTERVAL).await;
         let mut slot = state.session.lock().await;
-        if let Slot::Active(s) = &*slot {
-            if s.last_activity.elapsed() > SESSION_IDLE_TIMEOUT {
+        if let Slot::Active(s) = &mut *slot {
+            if Arc::strong_count(&s.uploads) > 1 {
+                // stream_to_part has its own stall timeout.
+                s.last_activity = Instant::now();
+            } else if s.last_activity.elapsed() > SESSION_IDLE_TIMEOUT {
                 let _ = state.events.send(format!(
                     "session from {} timed out after {}s idle; freeing slot",
                     s.sender_alias,
@@ -371,6 +378,7 @@ async fn prepare_upload(
             sender_alias: req.info.alias.clone(),
             files,
             last_activity: Instant::now(),
+            uploads: Arc::new(()),
         });
     }
 
@@ -420,7 +428,7 @@ async fn upload(
 
     // Validate under lock, then stream without holding the lock.
     // Error responses mirror the official app.
-    let (dto, dest_dir) = {
+    let (dto, dest_dir, _in_flight) = {
         let mut slot = state.session.lock().await;
         let Slot::Active(session) = &mut *slot else {
             return err(StatusCode::CONFLICT, "No session");
@@ -441,7 +449,7 @@ async fn upload(
             return err(StatusCode::FORBIDDEN, "Invalid token");
         }
         session.last_activity = Instant::now();
-        (fslot.dto.clone(), state.cfg.dest.clone())
+        (fslot.dto.clone(), state.cfg.dest.clone(), session.uploads.clone())
     };
 
     // Stream to a unique temp file first (unique names make parallel uploads

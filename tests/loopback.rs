@@ -886,6 +886,135 @@ async fn reaper_frees_abandoned_session() {
     let _ = do_prepare(&c, &s, &[("g", "y.bin", b"y")]).await;
 }
 
+/// Make the active session look idle for longer than the timeout, then let the
+/// reaper run one tick.
+async fn expire_and_reap(s: &TestServer) {
+    use lsq::receiver::{reap_stale_sessions, Slot, REAPER_INTERVAL, SESSION_IDLE_TIMEOUT};
+    match &mut *s.state.session.lock().await {
+        Slot::Active(session) => {
+            session.last_activity = std::time::Instant::now()
+                - SESSION_IDLE_TIMEOUT
+                - std::time::Duration::from_secs(1);
+        }
+        _ => panic!("expected an active session"),
+    }
+    let reaper = tokio::spawn(reap_stale_sessions(s.state.clone()));
+    tokio::time::sleep(REAPER_INTERVAL + std::time::Duration::from_millis(500)).await;
+    reaper.abort();
+}
+
+type BodyTx = tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, std::io::Error>>;
+
+/// Start an upload whose body is fed by hand through the returned sender.
+fn start_fed_upload(
+    c: &reqwest::Client,
+    s: &TestServer,
+    sess: &PrepareUploadResponse,
+    file_id: &str,
+    len: usize,
+) -> (BodyTx, tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+    let req = c
+        .post(format!(
+            "{}{API_BASE}/upload?sessionId={}&fileId={file_id}&token={}",
+            base(s),
+            sess.session_id,
+            sess.files[file_id]
+        ))
+        .header("content-length", len)
+        .body(reqwest::Body::wrap_stream(body));
+    (tx, tokio::spawn(req.send()))
+}
+
+/// Wait until the receiver has written `bytes` bytes of partial files.
+async fn wait_for_part_bytes(s: &TestServer, bytes: u64) {
+    for _ in 0..500 {
+        let written: u64 = std::fs::read_dir(s.dest.path())
+            .unwrap()
+            .filter_map(|e| e.ok()?.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        if written >= bytes {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("receiver never wrote {bytes} bytes");
+}
+
+/// An upload that takes longer than the idle timeout is not reaped.
+#[tokio::test]
+async fn reaper_spares_upload_in_flight() {
+    let s = start_server(AcceptMode::Yes, None).await;
+    let c = client();
+    let sess = do_prepare(&c, &s, &[("f", "big.bin", &[0u8; 100])]).await;
+    let (tx, upload) = start_fed_upload(&c, &s, &sess, "f", 100);
+    tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    wait_for_part_bytes(&s, 50).await;
+    expire_and_reap(&s).await;
+    tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    drop(tx);
+    assert_eq!(upload.await.unwrap().unwrap().status(), 200);
+}
+
+/// A sender that vanishes after the last byte, while the receiver is still
+/// finalizing, drops the handler. The session must still be reapable.
+#[tokio::test]
+async fn reaper_frees_session_when_client_leaves_during_finalize() {
+    let s = start_server(AcceptMode::Yes, None).await;
+    let c = client();
+    let sess = do_prepare(&c, &s, &[("f", "big.bin", &[0u8; 100])]).await;
+    let (tx, upload) = start_fed_upload(&c, &s, &sess, "f", 100);
+    tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    wait_for_part_bytes(&s, 50).await;
+    {
+        // Holding the lock parks the handler between the last byte and the
+        // rename, which is where a slow fsync would leave it.
+        let _slot = s.state.session.lock().await;
+        tx.send(Ok(vec![0u8; 50].into())).unwrap();
+        drop(tx);
+        wait_for_part_bytes(&s, 100).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        upload.abort();
+        let _ = upload.await;
+        drop(c);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    expire_and_reap(&s).await;
+    let _ = do_prepare(&client(), &s, &[("g", "next.bin", b"y")]).await;
+}
+
+/// An upload left over from a cancelled session must not make the reaper think
+/// the next session is idle.
+#[tokio::test]
+async fn leftover_upload_does_not_affect_next_session() {
+    let s = start_server(AcceptMode::Yes, None).await;
+    let c = client();
+    let old = do_prepare(&c, &s, &[("f", "old.bin", &[0u8; 100])]).await;
+    let (old_tx, old_upload) = start_fed_upload(&c, &s, &old, "f", 100);
+    old_tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    wait_for_part_bytes(&s, 50).await;
+    c.post(format!("{}{API_BASE}/cancel?sessionId={}", base(&s), old.session_id))
+        .send().await.unwrap();
+
+    let new = do_prepare(&c, &s, &[("g", "new.bin", &[0u8; 100])]).await;
+    let (new_tx, new_upload) = start_fed_upload(&c, &s, &new, "g", 100);
+    new_tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    wait_for_part_bytes(&s, 100).await;
+
+    old_tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    drop(old_tx);
+    assert_eq!(old_upload.await.unwrap().unwrap().status(), 409);
+
+    expire_and_reap(&s).await;
+    new_tx.send(Ok(vec![0u8; 50].into())).unwrap();
+    drop(new_tx);
+    assert_eq!(new_upload.await.unwrap().unwrap().status(), 200);
+}
+
 /// An announcement missing version/port/protocol and using only the legacy v1
 /// `announcement` flag still parses and counts as a reply-worthy peer.
 #[tokio::test]
